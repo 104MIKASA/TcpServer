@@ -1,0 +1,533 @@
+#include <cstdlib>
+#include <iostream>
+#include <string>
+#include <vector>
+#include <cassert>
+#include <string>
+#include <cstring>
+#include <ctime>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <functional>
+#include <sys/epoll.h>
+#include <unordered_map>
+
+#define INF 0
+#define DBG 1
+#define ERR 2
+#define LOG_LEVEL DBG
+#define LOG(level, format, ...) do{\
+        if(level < LOG_LEVEL) break;\
+        time_t t = time(NULL);\
+        struct tm *ltm = localtime(&t);\
+        char tmp[32] = {0};\
+        strftime(tmp, 31, "%H:%M:%S", ltm);\
+        fprintf(stdout, "[%s %s:%d]" format "\n", tmp, __FILE__, __LINE__, ##__VA_ARGS__);\
+    }while(0)
+
+#define IFN_LOG(format, ...) LOG(INF, format, ##__VA_ARGS__)
+#define DBG_LOG(format, ...) LOG(DBG, format, ##__VA_ARGS__)
+#define ERR_LOG(format, ...) LOG(ERR, format, ##__VA_ARGS__)
+
+
+#define BUFFER_DEFAULT_SIZE 1024
+
+class Buffer
+{
+private:
+    std::vector<char> _buffer;//使用vector管理缓冲区数据
+    uint64_t _reader_idx;//读偏移
+    uint64_t _writer_idx;//写偏移
+public:
+    //初始化函数
+    Buffer():_reader_idx(0), _writer_idx(0),_buffer(BUFFER_DEFAULT_SIZE){}
+
+    char *Begin(){
+        return &*_buffer.begin();
+    }
+
+    //获取当前写入起始地址
+    char *WritePosition(){
+        //_buffer的空间起始地址，加上写偏移，就是当前写入起始地址
+        return Begin() + _writer_idx;
+    }
+
+    //获取当前读取起始地址
+    char *ReadPosition(){
+        return Begin() + _reader_idx;
+    }
+
+    //获取缓冲区末尾空间大小--写偏移之后的空闲空间
+    uint64_t TailIdleSize(){
+        return _buffer.size() - _writer_idx;
+    }
+
+    //获取缓冲区起始空间大小--读偏移之后的空闲空间
+    uint64_t HeadIdleSize(){
+        return _reader_idx;
+    }
+
+    //获取可读数据大小--写偏移-读偏移
+    uint64_t ReadAbleSize(){
+        return _writer_idx - _reader_idx;
+    }
+
+    //将读偏移向后移动
+    void MoveReadOffset(uint64_t len){
+        //向后移动的长度不能大于可读数据大小
+        assert(len <= ReadAbleSize());//
+        _reader_idx += len;
+    }
+
+    //将写偏移向后移动
+    void MoveWriteOffset(uint64_t len){
+        //
+        assert(len <= TailIdleSize());//
+        _writer_idx += len;
+    }
+    
+    //确保可写空间足够（整体空闲空间够了就移动数据，否则就扩容）
+    void EnsureWriteSpace(uint64_t len){
+        //如果缓冲区末尾空间足够，直接返回
+        if(TailIdleSize() >= len){
+            return;
+        }
+        //如果缓冲区起始空间足够，将可读数据复制到缓冲区起始地址
+        if(HeadIdleSize() + TailIdleSize() >= len){
+            uint64_t rsz = HeadIdleSize() ;//
+            std::copy(ReadPosition(), ReadPosition() + rsz, Begin());//将可读数据复制到缓冲区起始地址
+            _reader_idx = 0;
+            _writer_idx = rsz;
+            _buffer.resize(_writer_idx + len);
+        }else{
+            //扩容
+            _buffer.resize(_writer_idx + len);
+        }
+    }
+    //写入数据
+    void Write(const void *data, uint64_t len){
+        if(len == 0) return;
+        EnsureWriteSpace(len);
+        const char *d = (const char *)data;
+        std::copy(d, d + len, WritePosition());
+        //d：源数据起始地址（比如 0x1000）
+        //d + len：源数据结束地址（比如 0x1000 + len）
+        //WritePosition()：目标缓冲区的起始地址（比如 0x2000）
+    }
+    void WriteAndPush(void *data, uint64_t len){
+        Write(data, len);
+        MoveWriteOffset(len);
+    }
+
+    void WriteString(const std::string &data){
+        return Write(data.c_str(), data.size());
+    }
+    void WriteStringAndPush(const std::string &data) {
+        WriteString(data);
+        MoveWriteOffset(data.size());
+    }
+
+    void WriteBuffer(Buffer &data){
+        return Write(data.ReadPosition(), data.ReadAbleSize());
+    }
+    void WriteBufferAndPush(Buffer &data){
+        WriteBuffer(data);
+        MoveWriteOffset(data.ReadAbleSize());
+    }
+    //读取数据
+    void Read(void *buf, uint64_t len){
+        //可读数据大小不能小于读取长度
+        assert(len <= ReadAbleSize());
+        std::copy(ReadPosition(), ReadPosition() + len, (char *)buf);
+    }
+    void ReadAndPop(void *buf, uint64_t len){
+        Read(buf,len);
+        MoveReadOffset(len);
+    }
+
+    std::string ReadAsString(uint64_t len){
+        assert(len <= ReadAbleSize());
+        std::string str;
+        str.resize(len);
+        Read(&str[0], len);
+        return str;
+    }
+    std::string ReadAsStringAndPop(uint64_t len){
+        assert(len <= ReadAbleSize());
+        std::string str = ReadAsString(len);
+        MoveReadOffset(len);
+        return str;
+    }
+
+    char *FindCRLF(){
+        char *res = (char*)memchr(ReadPosition(), '\n', ReadAbleSize());
+        return res;
+    }
+
+    std::string GetLine(){
+        char *pos= FindCRLF();
+        if(pos == nullptr){
+            return "";
+        }
+        //+1 是为了包含\n字符
+        return ReadAsString(pos - ReadPosition() + 1);
+    }
+    //清空缓冲区
+    void Clear(){
+        _reader_idx = 0;
+        _writer_idx = 0;
+    }
+};
+
+#define MAX_LISTEN 1024
+class Socket{
+private:
+    int _sockfd;
+public:
+    Socket():_sockfd(-1){}
+    Socket(int fd):_sockfd(fd){}
+    ~Socket(){Close();}
+    int Fd(){return _sockfd;}
+	//创建套接字
+    bool Create(){
+        //int socket(int domain, int type, int protocol);
+        //domain：协议族，AF_INET表示IPv4
+        //type：套接字类型，SOCK_STREAM表示流式套接字
+        //protocol：协议，0表示默认协议
+        //返回值：套接字描述符，-1表示失败
+        //如果失败，会设置errno为错误码
+        //如果成功，会返回套接字描述符
+        _sockfd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (_sockfd < 0){
+            ERR_LOG("create socket failed");
+            return false;
+        }
+        return true;
+    }
+	//绑定地址信息
+    bool Bind(const std::string &ip, uint16_t port){
+        struct sockaddr_in addr;//绑定地址信息
+        addr.sin_family = AF_INET;//协议族，AF_INET表示IPv4
+        addr.sin_addr.s_addr = inet_addr(ip.c_str());//将字符串转换为IP地址
+        addr.sin_port = htons(port);//将端口号转换为网络字节序
+        //将绑定地址信息绑定到套接字
+        //返回值：0表示成功，-1表示失败
+        //如果失败，会设置errno为错误码
+        socklen_t len = sizeof(struct sockaddr_in);//绑定地址信息的大小
+        //int bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
+        int ret = bind(_sockfd, (struct sockaddr *)&addr, len);//将绑定地址信息绑定到套接字
+        if(ret < 0){
+            ERR_LOG("bind failed");
+            return false;
+        }
+        return true;
+    }
+	// 开始监听
+    bool Listen(int backlog = MAX_LISTEN){
+        //int listen(int sockfd, int backlog)
+        int ret = listen(_sockfd, backlog);//将套接字设置为监听状态，backlog：最大连接数
+        if(ret < 0){
+            ERR_LOG("listen failed");
+            return false;
+        }
+        //如果成功，会返回0
+        return true;
+    }
+	// 向服务器发起连接
+    bool Connect(const std::string &ip, uint16_t port){
+        struct sockaddr_in addr;//绑定地址信息
+        addr.sin_family = AF_INET;//协议族，AF_INET表示IPv4
+        addr.sin_addr.s_addr = inet_addr(ip.c_str());//将字符串转换为IP地址
+        addr.sin_port = htons(port);//将端口号转换为网络字节序
+        socklen_t len = sizeof(struct sockaddr_in);//绑定地址信息的大小
+        //int connect(int sockfd, struct sockaddr*addr, socklen_t len);
+        int ret = connect(_sockfd, (struct sockaddr *)&addr, len);//将绑定地址信息绑定到套接字
+        if(ret < 0){
+            ERR_LOG("connect failed");
+            return false;
+        }
+        return true;
+    }
+	// 获取新连接
+    int Accept(){
+        //int accept(int sockfd, struct sockaddr *addr, socklen_t *len);
+        int newfd = accept(_sockfd, nullptr, nullptr);//等待新连接
+        if(newfd < 0){
+            ERR_LOG("accept failed");
+            return -1;
+        }
+        return newfd;
+    }
+	// 接收数据
+    ssize_t Recv(void *buf, size_t len, int flag = 0){
+        //ssize_t recv(int sockfd, void *buf, size_t len, int flag);
+        ssize_t ret = recv(_sockfd, buf, len, flag) ;
+        if (ret < 0) {
+            //如果errno是EAGAIN或EWOULDBLOCK，说明是非阻塞套接字，没有数据可读
+            //EAGAIN：非阻塞套接字，没有数据可读
+            //EWOULDBLOCK：非阻塞套接字，没有数据可读，但是连接没有断开
+            if(errno == EAGAIN || errno == EWOULDBLOCK){
+                return 0;//没有接收到数据
+            }
+            ERR_LOG("recv failed");
+            return -1;
+        }
+        return ret;
+    }
+    //非阻塞接收数据
+    ssize_t NonBlockRecv(void *buf, size_t len, int flag = 0){
+        return Recv(buf, len, flag);
+    }
+
+	// 发送数据
+    ssize_t Send(const void *buf, size_t len, int flag = 0){
+        //ssize_t send(int sockfd, const void *buf, size_t len, int flag);
+        ssize_t ret = send(_sockfd, buf, len, flag) ;
+        if (ret < 0) {
+            if(errno == EAGAIN || errno == EWOULDBLOCK){
+                return 0;
+            }
+            ERR_LOG("send failed");
+            return -1;
+        }
+        return ret;
+    }
+    //非阻塞发送数据
+    ssize_t NonBlockSend(void *buf, size_t len, int flag = 0){
+        return Send(buf, len, MSG_DONTWAIT);
+    }
+
+	// 关闭套接字
+    void Close(){
+        if(_sockfd != -1){
+            close(_sockfd);
+            _sockfd = -1;
+        }
+    }
+	// 创建一个服务端连接
+    bool CreateServer(uint16_t port, const std::string &ip = "0.0.0.0", bool block_flag = false){
+        //1.创建套接字, 2.绑定地址信息, 3.开始监听, 4.设置非阻塞属性, 5.设置套接字选项---开启地址端口重用
+        if(!Create()) return false;
+        if(block_flag) NonBlock();
+        if(!Bind(ip, port)) return false;
+        if(!Listen()) return false;
+        ReuseAddress();
+        return true;
+    }
+	// 创建一个客户端连接   
+    bool CreateClient(uint16_t port, const std::string &ip){
+        //1.创建套接字， 2.指向连接服务器
+        if (Create() == false) return false; 
+        if (Connect(ip, port) == false) return false;
+        return true;
+    }
+
+    //设置套接字选项---开启地址端口重用
+    void ReuseAddress(){
+        //int setsockopt(int sockfd, int level, int optname, const void *optval, socklen_t optlen);
+        //int setsockopt(int sockfd, int level, int optname, void *val, int vallen);
+        //setsockopt：设置套接字选项
+        //level：协议族，SOL_SOCKET表示套接字选项
+        //optname：选项名称，SO_REUSEADDR表示开启地址端口重用
+        //val：选项值，1表示开启，0表示关闭
+        //vallen：选项值的大小，sizeof(int)表示1个int类型
+        int val = 1;//开启地址端口重用
+        //SO_REUSEADDR，允许重用处于 TIME_WAIT 状态的本地地址和端口。
+        setsockopt(_sockfd, SOL_SOCKET, SO_REUSEADDR, (void*)&val, sizeof(int));
+        val = 1;//开启端口重用
+        //SO_REUSEPORT，允许多个套接字绑定到完全相同的 IP 和端口，用于实现多进程/多线程负载均衡（Linux 3.9+ 支持）。
+        setsockopt(_sockfd, SOL_SOCKET, SO_REUSEPORT, (void*)&val, sizeof(int));
+    }
+    //设置套接字阻塞属性---设置为非阻塞
+    void NonBlock(){
+        //int fcntl(int fd, int cmd, ... /* arg */ );
+        //fd：文件描述符，_sockfd表示套接字描述符
+        //cmd：命令，F_GETFL表示获取文件状态标志
+        //arg：参数，0表示获取文件状态标志
+        //返回值：文件状态标志，-1表示失败
+        //如果失败，会设置errno为错误码
+        int flag = fcntl(_sockfd, F_GETFL, 0);
+        fcntl(_sockfd, F_SETFL, flag | O_NONBLOCK);
+    }
+};
+
+//对描述符的监控事件做管理
+class Channel{
+private:
+    int _fd;
+    uint32_t _events;//当前需要监控的事件
+    uint32_t _revents;//当前连接触发的事件
+    using EventCallback = std::function<void()>;
+    EventCallback _read_callback;
+    EventCallback _write_callback;
+    EventCallback _error_callback;
+    EventCallback _close_callback;
+    EventCallback _event_callback;
+public:
+    Channel(int fd):_fd(fd), _events(0), _revents(0){}
+    int Fd(){ return _fd; }
+    void SetREvents(uint32_t revents){ _revents = revents; }
+    uint32_t Events(){ return _events; }
+    void SetReadCallback(EventCallback &cb){ _read_callback = cb;}//设置可读事件回调函数
+    void SetWriteCallback(EventCallback &cb){ _write_callback = cb;}//设置可写事件回调函数
+    void SetErrorCallback(EventCallback &cb){ _error_callback = cb;}//设置错误事件回调函数
+    void SetCloseCallback(EventCallback &cb){ _close_callback = cb;}//设置挂断事件回调函数
+    void SetEventCallback(EventCallback &cb){ _event_callback = cb;}//设置任意事件回调函数
+    //判断是否可读
+    bool ReadAble(){ return (_events & EPOLLIN); }
+    //判断是否可写
+    bool WriteAble(){ return (_events & EPOLLOUT); }
+    //对描述符监控可读
+    void EnableRead(){ _events |= EPOLLIN; }
+    //对描述符监控可写
+    void EnableWrite(){ _events |= EPOLLOUT;}
+    //解除可读事件监控
+    void DisableRead(){ _events &= ~EPOLLIN; }
+    //解除可写事件监控
+    void DisableWrite(){ _events &= ~EPOLLOUT; }
+    //解除所有事件监控
+    void DisableAll(){ _events = 0; }
+    //移除描述符的监控事件
+    void Remove();
+    //处理事件
+    void HandleEvent(){
+        if((_revents & EPOLLIN) && (_revents & EPOLLHUP) || (_revents & EPOLLPRI)){
+            if(_read_callback)
+            {
+                 _read_callback();
+            }
+        }
+        /*有可能会释放连接的操作事件，一次只处理一个*/
+        if (_revents & EPOLLOUT) {
+            if (_write_callback) 
+            {
+                _write_callback();
+            }
+        }else if (_revents & EPOLLERR) {
+            if (_error_callback) 
+            {
+                _error_callback();//一旦出错，就会释放连接，因此要放到前边调用任意回调
+            }
+        }else if (_revents & EPOLLHUP) {
+            if (_close_callback) 
+            {
+                _close_callback();
+            }
+        }
+        if (_event_callback) 
+        {
+            _event_callback();
+        }
+    }
+
+    //1.事件管理
+    // 描述符是否可读
+    // 描述符是否可写
+    // 对描述符监控可读
+    // 对描述符监控可写
+    // 解除可读事件监控
+    // 解除可写事件监控
+    // 解除所有事件监控
+    //2.事件处理
+    //需要处理的事件：可读，可写，挂断，错误， 任意
+    //事件处理的回调函数
+};
+
+#define MAX_EPOLLEVENTS 1024
+//对任意的描述符进行IO事件监控
+class Poller{
+private:
+    int _epfd;
+    struct epoll_event _evs[MAX_EPOLLEVENTS];//epoll事件数组
+    std::unordered_map<int, Channel *> _channels;//描述符到channel的映射
+    //key：描述符，value：channel
+    //如果描述符在监控列表中，_channels中就会有对应的channel
+    //如果描述符不在监控列表中，_channels中就不会有对应的channel
+
+private:
+    //对epoll封装
+    void Update(Channel *channel, int op){
+        //epoll_ctl(int epfd, int op, int fd, struct epoll_event *event)
+        //epfd：epoll描述符，_epfd表示epoll描述符
+        //op：操作，EPOLL_CTL_ADD表示添加事件监控，EPOLL_CTL_MOD表示修改事件监控，EPOLL_CTL_DEL表示移除事件监控
+        //fd：描述符，_fd表示描述符
+        //event：事件监控结构体，_events表示需要监控的事件，_data表示用户数据
+        int fd = channel->Fd();
+        struct epoll_event ev;
+        ev.data.fd = fd;
+        ev.events = channel->Events();
+        int ret = epoll_ctl(_epfd, op, fd, &ev);
+        if(ret < 0){
+            ERR_LOG("epoll_ctl failed");
+        }
+        return ;
+    }
+    //判断一个channel是否在监控列表中
+    bool HasChannel(Channel *channel){
+        auto t = _channels.find(channel->Fd());
+        if(t == _channels.end()){
+            return false;
+        }
+        return true;
+    }
+public:
+    Poller(){
+        _epfd = epoll_create1(EPOLL_CLOEXEC);
+        if(_epfd < 0){
+            ERR_LOG("epoll_create1 failed");
+            abort();//退出程序
+        }
+    }
+    //添加或修改事件监控
+    void UpdateEvent(Channel *channel){
+        bool ret = HasChannel(channel);
+        if(ret == false){
+            //不存在，添加事件监控
+            return Update(channel, EPOLL_CTL_ADD);
+        }
+        return Update(channel, EPOLL_CTL_MOD);
+        
+    }
+    //移除事件监控
+    void RemoveEvent(Channel *channel){
+        auto it = _channels.find(channel->Fd());
+        if(it != _channels.end()){
+            _channels.erase(it);
+        }
+        Update(channel, EPOLL_CTL_DEL);
+
+    }
+    //开始监控，返回活跃连接
+    void Poll(std::vector<Channel*> *active){
+        //int epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout);
+        //epfd：epoll描述符，_epfd表示epoll描述符
+        //events：事件监控数组，_evs表示事件监控数组
+        //maxevents：最大监控事件数量，MAX_EPOLLEVENTS表示最大监控事件数量
+        //timeout：超时时间，-1表示无限等待
+        //返回值：活跃连接数量，-1表示失败
+        //如果失败，会设置errno为错误码
+        int nfds = epoll_wait(_epfd, _evs, MAX_EPOLLEVENTS, -1);
+        if(nfds < 0){
+            if(errno == EINTR){
+                return ;
+            }
+            ERR_LOG("EPOLL WAIT ERROR:%s\n", strerror(errno));
+            abort();//退出程序
+        }
+        //遍历活跃连接，将活跃连接的事件添加到active中
+        for(int i = 0; i < nfds; i++){
+            //根据描述符找到对应的channel
+            auto it = _channels.find(_evs[i].data.fd);
+            //如果channel不存在，说明是错误事件，直接跳过
+            assert(it != _channels.end());
+            //设置活跃连接的事件
+            it->second->SetREvents(_evs[i].events);
+            //将活跃连接添加到active中
+            active->push_back(it->second);
+        }
+        return ;
+    }
+};
