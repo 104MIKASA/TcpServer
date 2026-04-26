@@ -14,6 +14,11 @@
 #include <functional>
 #include <sys/epoll.h>
 #include <unordered_map>
+#include <mutex>
+#include <thread>
+#include <memory>
+#include <sys/eventfd.h>
+
 
 #define INF 0
 #define DBG 1
@@ -354,10 +359,15 @@ public:
     }
 };
 
+
+//类的声明
+class Poller;
+class EventLoop;
 //对描述符的监控事件做管理
 class Channel{
 private:
     int _fd;
+    EventLoop *_loop;
     uint32_t _events;//当前需要监控的事件
     uint32_t _revents;//当前连接触发的事件
     using EventCallback = std::function<void()>;
@@ -367,31 +377,33 @@ private:
     EventCallback _close_callback;
     EventCallback _event_callback;
 public:
-    Channel(int fd):_fd(fd), _events(0), _revents(0){}
+    Channel(EventLoop *loop, int fd):_fd(fd), _events(0), _revents(0), _loop(loop){}
     int Fd(){ return _fd; }
     void SetREvents(uint32_t revents){ _revents = revents; }
     uint32_t Events(){ return _events; }
-    void SetReadCallback(EventCallback &cb){ _read_callback = cb;}//设置可读事件回调函数
-    void SetWriteCallback(EventCallback &cb){ _write_callback = cb;}//设置可写事件回调函数
-    void SetErrorCallback(EventCallback &cb){ _error_callback = cb;}//设置错误事件回调函数
-    void SetCloseCallback(EventCallback &cb){ _close_callback = cb;}//设置挂断事件回调函数
-    void SetEventCallback(EventCallback &cb){ _event_callback = cb;}//设置任意事件回调函数
+    void SetReadCallback(const EventCallback &cb){ _read_callback = cb;}//设置可读事件回调函数
+    void SetWriteCallback(const EventCallback &cb){ _write_callback = cb;}//设置可写事件回调函数
+    void SetErrorCallback(const EventCallback &cb){ _error_callback = cb;}//设置错误事件回调函数
+    void SetCloseCallback(const EventCallback &cb){ _close_callback = cb;}//设置挂断事件回调函数
+    void SetEventCallback(const EventCallback &cb){ _event_callback = cb;}//设置任意事件回调函数
     //判断是否可读
     bool ReadAble(){ return (_events & EPOLLIN); }
     //判断是否可写
     bool WriteAble(){ return (_events & EPOLLOUT); }
     //对描述符监控可读
-    void EnableRead(){ _events |= EPOLLIN; }
+    void EnableRead(){ _events |= EPOLLIN; Update(); }
     //对描述符监控可写
-    void EnableWrite(){ _events |= EPOLLOUT;}
+    void EnableWrite(){ _events |= EPOLLOUT;Update(); }
     //解除可读事件监控
-    void DisableRead(){ _events &= ~EPOLLIN; }
+    void DisableRead(){ _events &= ~EPOLLIN; Update(); }
     //解除可写事件监控
-    void DisableWrite(){ _events &= ~EPOLLOUT; }
+    void DisableWrite(){ _events &= ~EPOLLOUT; Update(); }
     //解除所有事件监控
-    void DisableAll(){ _events = 0; }
+    void DisableAll(){ _events = 0; Update(); }
     //移除描述符的监控事件
     void Remove();
+    //更新描述符的监控事件
+    void Update();
     //处理事件
     void HandleEvent(){
         if((_revents & EPOLLIN) && (_revents & EPOLLHUP) || (_revents & EPOLLPRI)){
@@ -486,6 +498,7 @@ public:
         bool ret = HasChannel(channel);
         if(ret == false){
             //不存在，添加事件监控
+            _channels.insert(std::make_pair(channel->Fd(), channel));
             return Update(channel, EPOLL_CTL_ADD);
         }
         return Update(channel, EPOLL_CTL_MOD);
@@ -531,3 +544,126 @@ public:
         return ;
     }
 };
+
+
+class EventLoop{
+private:
+    using Functor = std::function<void()>;
+    std::thread::id _thread_id;//事件循环线程ID
+    int _event_fd;//eventfd唤醒IO事件监控有可能导致的阻塞
+    std::unique_ptr<Channel> _event_channel;
+    Poller _poller;
+    std::vector<Functor> _tasks;//任务队列
+    std::mutex _mutex;
+public:
+    void RunAllTask(){
+        std::vector<Functor> functor;
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            _tasks.swap(functor);
+        }
+        for(auto &i : functor){
+            i();
+        }
+        return ;
+    }
+    static int CreateEventFd(){
+        int efd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        if(efd < 0){
+            ERR_LOG("Create EventFd failed");
+            abort();//退出程序
+        }
+        return efd;
+    }
+    void ReadEventfd(){
+        uint64_t res = 0;
+        int ret = read(_event_fd, &res, sizeof(res));
+        if(ret < 0){
+            // //EINTR -- 被信号打断；   EAGAIN -- 表示无数据可读
+            if(errno == EINTR || errno == EAGAIN){
+                //如果读取失败，说明是被中断，直接返回
+                return ;
+            }
+            ERR_LOG("Read EventFd failed");
+            abort();//退出程序
+        }
+        return ;
+       }
+    void WakeUpEventFd(){
+        uint64_t val = 1;
+        int ret = write(_event_fd, &val, sizeof(val));
+        if(ret < 0){
+            if(errno == EINTR){
+                //如果写入失败，说明是被中断，直接返回
+                return ;
+            }
+            ERR_LOG("Write EventFd failed");    
+            abort();//退出程序
+        }
+        return ;
+       }
+public:
+    //事件循环构造函数
+    EventLoop():_thread_id(std::this_thread::get_id()),
+                _event_fd(CreateEventFd()),
+                _event_channel(new Channel(this, _event_fd))
+                {
+                    //给eventfd添加可读回调函数，读取eventfd事件通知次数
+                    _event_channel->SetReadCallback(std::bind(&EventLoop::ReadEventfd, this));
+                    //启动监控eventfd的可读事件
+                    _event_channel->EnableRead();
+                    
+                }
+
+    void Start(){
+        //1.事件监控
+        std::vector<Channel*> active;
+        _poller.Poll(&active);
+        //2.事件处理
+        for(auto &i : active){
+            i->HandleEvent();
+        }
+        //3.执行任务
+        RunAllTask();
+    }
+    //判断是否在当前线程中
+    bool IsInLoop(){
+        return _thread_id == std::this_thread::get_id();
+    }
+    //判断将要执行的任务是否处于当前线程中，如果是则执行，不是则压入队列
+    void RunInLoop(const Functor &cb){
+        if(IsInLoop()){
+           return cb();
+        }
+        else{
+            return QueueInLoop(cb);
+        }
+    }
+    //将任务压入队列
+    void QueueInLoop(const Functor &cb){
+        {
+            std::unique_lock<std::mutex> _lock(_mutex);
+            _tasks.push_back(cb);
+        }
+        //唤醒有可能因为没有事件就绪，而导致的epoll阻塞
+        WakeUpEventFd();
+    }
+    //更新事件监控
+    void UpdateEvent(Channel *channel){
+        return _poller.UpdateEvent(channel);
+    }
+
+    //移除事件监控
+    void RemoveEvent(Channel *channel){
+        return _poller.RemoveEvent(channel);
+    }
+};
+
+
+void Channel::Remove(){
+    _loop->RemoveEvent(this);
+}
+
+void Channel::Update( ){
+    return _loop->UpdateEvent(this);
+}
