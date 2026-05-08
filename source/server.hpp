@@ -18,6 +18,8 @@
 #include <thread>
 #include <memory>
 #include <sys/eventfd.h>
+#include <time.h>
+#include <sys/timerfd.h>    
 
 
 #define INF 0
@@ -545,6 +547,131 @@ public:
     }
 };
 
+using TaskFunc = std::function<void()>;
+using ReleaseFunc = std::function<void()>;
+class TimerTask{
+private:
+    uint64_t _id;       // 定时器任务对象ID
+    uint32_t _timeout;  //定时任务的超时时间
+    bool _canceled;     // false-表示没有被取消， true-表示被取消
+    TaskFunc _task_cb;  //定时器对象要执行的定时任务
+    ReleaseFunc _release; //用于删除TimerWheel中保存的定时器对象信息
+public:
+    TimerTask(uint64_t id, uint32_t delay, const TaskFunc &cb): 
+        _id(id), _timeout(delay), _task_cb(cb), _canceled(false) {}
+    ~TimerTask() { 
+        if (_canceled == false) _task_cb(); 
+        _release(); 
+    }
+    void Cancel() { _canceled = true; }
+    void SetRelease(const ReleaseFunc &cb) { _release = cb; }
+    uint32_t DelayTime() { return _timeout; }
+};
+
+class TimerWheel {
+private:
+    using WeakTask = std::weak_ptr<TimerTask>;
+    using PtrTask = std::shared_ptr<TimerTask>;
+    int _tick;      //当前的秒针，走到哪里释放哪里，释放哪里，就相当于执行哪里的任务
+    int _capacity;  //表盘最大数量---其实就是最大延迟时间
+    std::vector<std::vector<PtrTask>> _wheel;
+    std::unordered_map<uint64_t, WeakTask> _timers;
+
+    EventLoop *_loop;
+    int _timerfd;//定时器描述符
+    std::unique_ptr<Channel> _timer_channel;
+private:
+    void RemoveTimer(uint64_t id) {
+        auto it = _timers.find(id);
+        if (it != _timers.end()) {
+            _timers.erase(it);
+        }
+    }
+    static int CreateTimerfd() {
+        int timerfd = timerfd_create(CLOCK_MONOTONIC, 0);
+        if (timerfd < 0) {
+        ERR_LOG("timerfd_create error");
+        abort();
+        }
+        // int timerfd_settime(int fd, int flags, struct itimerspec *new,
+        // struct itimerspec *old);
+        struct itimerspec itime;
+        itime.it_value.tv_sec = 1;
+        itime.it_value.tv_nsec = 0; // 第一次超时时间为1s后
+        itime.it_interval.tv_sec = 1;
+        itime.it_interval.tv_nsec = 0; // 第一次超时后，每次超时的间隔时
+        timerfd_settime(timerfd, 0, &itime, NULL);
+        return timerfd;
+    }
+    int ReadTimefd(){
+        uint64_t times;
+        //有可能因为其他描述符的事件处理花费事件比较长，然后在处理定时器描述符事件的时候，有可能就已经超时了很多次
+        //read读取到的数据times就是从上一次read之后超时的次数
+        int ret = read(_timerfd, &times, 8);
+        if (ret < 0) {
+            ERR_LOG("READ TIMEFD FAILED!");
+            abort();
+        }
+        return times;
+    }
+
+    //这个函数应该每秒钟被执行一次，相当于秒针向后走了一步
+    void RunTimerTask() {
+        _tick = (_tick + 1) % _capacity;
+        _wheel[_tick].clear();//清空指定位置的数组，就会把数组中保存的所有管理定时器对象的shared_ptr释放掉
+    }
+    void OnTime(){
+        ReadTimefd();
+        RunTimerTask();
+    }
+    void TimerAddInLoop(uint64_t id, uint32_t delay, const TaskFunc &cb) {
+      PtrTask pt(new TimerTask(id, delay, cb));
+      pt->SetRelease(std::bind(&TimerWheel::RemoveTimer, this, id));
+      int pos = (_tick + delay) % _capacity;
+      _wheel[pos].push_back(pt);
+      _timers[id] = WeakTask(pt);
+    }
+    void TimerRefreshInLoop(uint64_t id) {
+        //通过保存的定时器对象的weak_ptr构造一个shared_ptr出来，添加到轮子中
+        auto it = _timers.find(id);
+        if (it == _timers.end()) {
+            return;//没找着定时任务，没法刷新，没法延迟
+        }
+        PtrTask pt = it->second.lock();//lock获取weak_ptr管理的对象对应的shared_ptr
+        int delay = pt->DelayTime();
+        int pos = (_tick + delay) % _capacity;
+        _wheel[pos].push_back(pt);
+    }
+    void TimerCancelInLoop(uint64_t id) {
+        auto it = _timers.find(id);
+        if (it == _timers.end()) {
+            return;//没找着定时任务，没法刷新，没法延迟
+        }
+        PtrTask pt = it->second.lock();
+        if (pt) pt->Cancel();
+    }
+public:
+    TimerWheel(EventLoop *loop):_capacity(60), _tick(0), _wheel(_capacity), 
+    _loop(loop), _timerfd(CreateTimerfd()), _timer_channel(new Channel(_loop, _timerfd))
+    {
+        _timer_channel->SetReadCallback(std::bind(&TimerWheel::OnTime, this));
+        _timer_channel->EnableRead();//启动读事件监控
+    }
+    /*定时器中有个_timers成员，定时器信息的操作有可能在多线程中进行，因此需要考虑线程安全问题*/
+    /*如果不想加锁，那就把对定期的所有操作，都放到一个线程中进行*/
+    void TimerAdd(uint64_t id, uint32_t delay, const TaskFunc &cb);
+    //刷新/延迟定时任务
+    void TimerRefresh(uint64_t id);
+    void TimerCancel(uint64_t id);
+    /*这个接口存在线程安全问题--这个接口实际上不能被外界使用者调用，只能在模块内，在对应的EventLoop线程内执行*/
+    bool HasTimer(uint64_t id) {
+        auto it = _timers.find(id);
+            if (it == _timers.end()) {
+                return false;
+            }
+            return true;
+    }
+};
 
 class EventLoop{
 private:
@@ -555,6 +682,8 @@ private:
     Poller _poller;
     std::vector<Functor> _tasks;//任务队列
     std::mutex _mutex;
+
+    TimerWheel _timer_wheel;//定时器模块
 public:
     void RunAllTask(){
         std::vector<Functor> functor;
@@ -606,7 +735,8 @@ public:
     //事件循环构造函数
     EventLoop():_thread_id(std::this_thread::get_id()),
                 _event_fd(CreateEventFd()),
-                _event_channel(new Channel(this, _event_fd))
+                _event_channel(new Channel(this, _event_fd)),
+                _timer_wheel(this)
                 {
                     //给eventfd添加可读回调函数，读取eventfd事件通知次数
                     _event_channel->SetReadCallback(std::bind(&EventLoop::ReadEventfd, this));
@@ -657,8 +787,149 @@ public:
     void RemoveEvent(Channel *channel){
         return _poller.RemoveEvent(channel);
     }
+    void TimerAdd(uint64_t id, uint32_t delay, const TaskFunc &cb){
+        return _timer_wheel.TimerAdd(id, delay, cb);
+    }
+    void TimerRefresh(uint64_t id){
+        return _timer_wheel.TimerRefresh(id);
+    }
+    void TimerCancel(uint64_t id){
+        return _timer_wheel.TimerCancel(id);
+    }
+    bool HasTimer(uint64_t id){
+        return _timer_wheel.HasTimer(id);
+    }
 };
 
+class Any{
+    private:
+        class holder {
+            public:
+                virtual ~holder() {}
+                virtual const std::type_info& type() = 0;
+                virtual holder *clone() = 0;
+        };
+        template<class T>
+        class placeholder: public holder {
+            public:
+                placeholder(const T &val): _val(val) {}
+                // 获取子类对象保存的数据类型
+                virtual const std::type_info& type() { return typeid(T); }
+                // 针对当前的对象自身，克隆出一个新的子类对象
+                virtual holder *clone() { return new placeholder(_val); }
+            public:
+                T _val;
+        };
+        holder *_content;
+    public:
+        Any():_content(NULL) {}
+        template<class T>
+        Any(const T &val):_content(new placeholder<T>(val)) {}
+        Any(const Any &other):_content(other._content ? other._content->clone() : NULL) {}
+        ~Any() { delete _content; }
+
+        Any &swap(Any &other) {
+            std::swap(_content, other._content);
+            return *this;
+        }
+
+        // 返回子类对象保存的数据的指针
+        template<class T>
+        T *get() {
+            //想要获取的数据类型，必须和保存的数据类型一致
+            assert(typeid(T) == _content->type());
+            return &((placeholder<T>*)_content)->_val;
+        }
+        //赋值运算符的重载函数
+        template<class T>
+        Any& operator=(const T &val) {
+            //为val构造一个临时的通用容器，然后与当前容器自身进行指针交换，临时对象释放的时候，原先保存的数据也就被释放
+            Any(val).swap(*this);
+            return *this;
+        }
+        Any& operator=(const Any &other) {
+            Any(other).swap(*this);
+            return *this;
+        }
+};
+class Connection;
+//DISCONECTED -- 连接关闭状态；   CONNECTING -- 连接建立成功-待处理状态
+//CONNECTED -- 连接建立完成，各种设置已完成，可以通信的状态；  DISCONNECTING -- 待关闭状态
+typedef enum { DISCONNECTED, CONNECTING, CONNECTED, DISCONNECTING}ConnStatu;//连接状态的枚举类型
+using PtrConnection = std::shared_ptr<Connection>;//连接的智能指针类型
+class Connection: public std::enable_shared_from_this<Connection> {
+private:
+    uint64_t _conn_id;//连接ID
+    int _sockfd;//socket文件描述符
+    bool _enable_inactive_release;//是否启动了非活跃连接超时销毁的判断标志
+    EventLoop *_loop;//事件循环的指针，用于在事件循环中调用回调函数
+    ConnStatu _statu;//连接状态
+    Socket _socket;//套接字操作的管理
+    Channel _channel;//连接的事件管理
+    Buffer _in_buffer;//输入缓冲区
+    Buffer _out_buffer;//输出缓冲区
+    Any _context;//请求的接收处理上下文
+
+    //这四个回调函数，是让服务器模块来设置的
+    using ConnectionCallback = std::function<void(const PtrConnection&)>;//连接的回调函数类型
+    using MessageCallback = std::function<void(const PtrConnection&, Buffer *)>;//消息的回调函数类型
+    using ClosedCallback = std::function<void(const PtrConnection&)>;
+    using AnyEventCallback = std::function<void(const PtrConnection&)>;
+
+    ConnectionCallback _connect_callback;//连接的回调函数
+    MessageCallback _message_callback;//消息的回调函数
+    ClosedCallback _closed_callback;//关闭的回调函数
+    AnyEventCallback _event_callback;//任意事件的回调函数
+    /*组件内的连接关闭回调--组件内设置的，因为服务器组件内会把所有的连接管理起来，一旦某个连接要关闭*/
+    /*就应该从管理的地方移除掉自己的信息*/
+    ClosedCallback _server_closed_callback;//服务器关闭的回调函数
+private:
+    //五个channel的回调函数
+    void HandleRead();//处理读事件的回调函数
+    void HandleWrite();//处理写事件的回调函数
+    void HandleClose();//处理关闭事件的回调函数
+    void HandleError();//处理错误事件的回调函数
+    void HandleEvent();//处理任意事件的回调函数
+
+    void EstablishedInLoop();//连接获取之后，所处的状态下要进行各种设置（启动读监控,调用回调函数）
+    void SendInLoop(char *data, size_t len);//发送数据,将数据发送输出缓冲区，但是要在线程安全的环境中调用
+    void Release();//释放连接
+    void ShutdownInLoop();//关闭连接，但是要在线程安全的环境中调用，关闭连接后，会调用关闭的回调函数
+    void EnableInactiveReleaseInLoop(int sec);//启用非活跃连接超时销毁的判断，但是要在线程安全的环境中调用
+    void CancelInactiveReleaseInLoop();//取消非活跃连接超时销毁的判断，但是要在线程安全的环境中调用
+    void UpgradeInLoop(const Any &context,
+                    const ConnectionCallback &conn,
+                    const MessageCallback &msg, 
+                    const ClosedCallback &closed,
+                    const AnyEventCallback &event);//切换协议--重置上下文，但是要在线程安全的环境中调用
+
+
+
+public:
+    Connection(EventLoop *loop, uint64_t conn_id, int sockfd):_conn_id(conn_id), _sockfd(sockfd),
+            _enable_inactive_release(false), _loop(loop), _statu(CONNECTING), _socket(_sockfd),
+            _channel(loop, _sockfd){}
+    ~Connection();
+    int Fd();//返回socket文件描述符
+    int Id();//返回连接ID
+    bool Connected();//返回连接状态
+    void SetConnected(const Any &connected);//设置连接状态
+    Any *GetContext();//获取上下文
+    void SetConnectedCallback(const ConnectionCallback &conn);//设置连接的回调函数
+    void SetMessageCallback(const MessageCallback &msg);//设置消息的回调函数
+    void SetClosedCallback(const ClosedCallback &closed);//设置关闭的回调函数
+    void SetAnyEventCallback(const AnyEventCallback &event);//设置任意事件的回调函数
+    void Established();
+    void Send(char *data, size_t len);//发送数据,将数据发送输出缓冲区
+    void Shutdown();//提供关闭接口
+    void EnableInactiveRelease();//启用非活跃连接超时销毁的判断
+    void CancelInactiveRelease();//取消非活跃连接超时销毁的判断
+    void Upgrade(const Any &context,const ConnectionCallback &conn, const MessageCallback &msg, 
+                 const ClosedCallback &closed, const AnyEventCallback &event);//切换协议--重置上下文
+
+
+
+};
 
 void Channel::Remove(){
     _loop->RemoveEvent(this);
@@ -666,4 +937,15 @@ void Channel::Remove(){
 
 void Channel::Update( ){
     return _loop->UpdateEvent(this);
+}
+
+void TimerWheel::TimerAdd(uint64_t id, uint32_t delay, const TaskFunc &cb) {
+    _loop->RunInLoop(std::bind(&TimerWheel::TimerAddInLoop, this, id, delay, cb));
+}
+//刷新/延迟定时任务
+void TimerWheel::TimerRefresh(uint64_t id) {
+    return _loop->RunInLoop(std::bind(&TimerWheel::TimerRefreshInLoop, this, id));
+}
+void TimerWheel::TimerCancel(uint64_t id) {
+    return _loop->RunInLoop(std::bind(&TimerWheel::TimerCancelInLoop, this, id));
 }
